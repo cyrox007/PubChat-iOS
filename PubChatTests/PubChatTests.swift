@@ -444,8 +444,10 @@ final class PubChatTests: XCTestCase {
         config.protocolClasses=[AuthPolicyFixtureProtocol.self]
         let session=URLSession(configuration:config)
         defer { session.invalidateAndCancel() }
-        let older=PubChatAPI(baseURL:URL(string:"https://older.test")!,session:session)
-        let current=PubChatAPI(baseURL:URL(string:"https://current.test")!,session:session)
+        // Unsigned CI simulator cannot access the app Keychain; isolate HTTP transport.
+        let deviceID = { "00000000-0000-4000-8000-000000000001" }
+        let older=PubChatAPI(baseURL:URL(string:"https://older.test")!,session:session,deviceID:deviceID)
+        let current=PubChatAPI(baseURL:URL(string:"https://current.test")!,session:session,deviceID:deviceID)
         let oldPolicy=try await older.registrationPolicy()
         XCTAssertNil(oldPolicy)
         let policy=try await current.registrationPolicy()

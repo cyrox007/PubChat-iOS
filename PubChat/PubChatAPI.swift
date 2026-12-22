@@ -5,8 +5,11 @@ import Foundation
 final class PubChatAPI {
     private let baseURL: URL
     private let session: URLSession
+    private let deviceID: () -> String
 
-    init(baseURL: URL? = nil, session: URLSession? = nil) {
+    init(baseURL: URL? = nil, session: URLSession? = nil,
+         deviceID: @escaping () -> String = { SecureStore.deviceID }) {
+        self.deviceID = deviceID
         let configured = Bundle.main.object(forInfoDictionaryKey: "PubChatAPIBaseURL") as? String
         self.baseURL = baseURL
             ?? URL(string: configured ?? "https://pubchat.ru/api")!
@@ -301,7 +304,7 @@ final class PubChatAPI {
             throw APIProblem(status: -1, reason: "Недопустимый APNs-токен.")
         }
         let body = try JSONSerialization.data(withJSONObject: [
-            "installation_uid": SecureStore.deviceID,
+            "installation_uid": deviceID(),
             "platform": "ios",
             "provider": "apns",
             "token": token,
@@ -311,7 +314,7 @@ final class PubChatAPI {
         let (result, _): (NativePushRegistrationEnvelope, String?) = try await request(
             "POST", "/notifications/v1/native-push/devices", body: body, accessToken: accessToken
         )
-        guard result.status == "ok", result.device.installationUID.lowercased() == SecureStore.deviceID.lowercased(),
+        guard result.status == "ok", result.device.installationUID.lowercased() == deviceID().lowercased(),
               result.device.platform == "ios", result.device.provider == "apns" else {
             throw APIProblem(status: -1, reason: "Сервер не подтвердил APNs-регистрацию.")
         }
@@ -333,7 +336,7 @@ final class PubChatAPI {
 
     func removeAPNsDevice(accessToken: String) async throws {
         let body = try JSONSerialization.data(withJSONObject: [
-            "installation_uid": SecureStore.deviceID,
+            "installation_uid": deviceID(),
         ])
         let _: (StatusEnvelope, String?) = try await request(
             "POST", "/notifications/v1/native-push/devices/remove", body: body, accessToken: accessToken
@@ -429,7 +432,7 @@ final class PubChatAPI {
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        request.setValue(SecureStore.deviceID, forHTTPHeaderField: "X-PubChat-Device-ID")
+        request.setValue(deviceID(), forHTTPHeaderField: "X-PubChat-Device-ID")
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw APIProblem(status: -1, reason: "Нет HTTP-ответа.")
@@ -457,7 +460,7 @@ final class PubChatAPI {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(SecureStore.deviceID, forHTTPHeaderField: "X-PubChat-Device-ID")
+        request.setValue(deviceID(), forHTTPHeaderField: "X-PubChat-Device-ID")
         request.setValue("PubChat-iOS/0.1", forHTTPHeaderField: "User-Agent")
         if let accessToken {
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
