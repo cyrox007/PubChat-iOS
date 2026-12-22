@@ -15,6 +15,32 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var spaceCategoryError: String?
     @Published private(set) var people: [Person] = []
     @Published private(set) var isBusy = false
+    @Published private(set) var registrationPolicy: RegistrationPolicy?
+    @Published private(set) var authRetrySeconds = 0
+    private var policyGeneration = 0
+    private var retryTask: Task<Void,Never>?
+
+    func loadRegistrationPolicy() async {
+        policyGeneration += 1
+        let generation = policyGeneration
+        let policy = try? await api.registrationPolicy()
+        if generation == policyGeneration { registrationPolicy = policy }
+    }
+
+    private func startAuthCooldown(_ duration: TimeInterval) {
+        retryTask?.cancel()
+        let deadline = ProcessInfo.processInfo.systemUptime + duration
+        authRetrySeconds = Int(min(Double(Int.max/2),max(0,ceil(duration))))
+        retryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let remaining = Int(min(Double(Int.max/2),max(0,ceil(deadline-ProcessInfo.processInfo.systemUptime))))
+                guard let self else { break }
+                self.authRetrySeconds = remaining
+                if remaining == 0 { break }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+    }
     @Published private(set) var isLoadingDirectory = false
     @Published private(set) var directoryError: String?
     @Published var errorMessage: String?
@@ -47,7 +73,7 @@ final class SessionViewModel: ObservableObject {
     private func performAuthentication(
         _ action: () async throws -> (IdentityEnvelope, String)
     ) async {
-        guard !isBusy else { return }
+        guard !isBusy, authRetrySeconds == 0 else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -55,6 +81,13 @@ final class SessionViewModel: ObservableObject {
             let (identity, cookie) = try await action()
             try completeAuthentication(identity, refreshCookie: cookie)
         } catch {
+            if let problem = error as? APIProblem {
+                if [429,503].contains(problem.status) { startAuthCooldown(problem.retryAfter ?? 2) }
+                if problem.reason == "password_policy_temporarily_unavailable" {
+                    policyGeneration += 1
+                    registrationPolicy = RegistrationPolicy(maxUtf8Bytes: 72)
+                }
+            }
             errorMessage = error.localizedDescription
         }
     }

@@ -371,14 +371,47 @@ struct BirthdayNotificationPreferencePayload: Encodable {
     }
 }
 
+struct RegistrationPolicy: Decodable, Equatable {
+    let maxUtf8Bytes: Int?
+    init(maxUtf8Bytes: Int?) { self.maxUtf8Bytes = maxUtf8Bytes }
+    enum CodingKeys: String, CodingKey {
+        case maxCharacters = "max_characters"
+        case maxUtf8Bytes = "max_utf8_bytes"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard try c.decode(Int.self, forKey: .maxCharacters) == 128,
+              c.contains(.maxUtf8Bytes) else {
+            throw DecodingError.dataCorruptedError(forKey: .maxCharacters, in: c, debugDescription: "Unknown registration policy")
+        }
+        let bytes = try c.decodeIfPresent(Int.self, forKey: .maxUtf8Bytes)
+        guard bytes == nil || bytes == 72 else {
+            throw DecodingError.dataCorruptedError(forKey: .maxUtf8Bytes, in: c, debugDescription: "Unknown registration policy")
+        }
+        maxUtf8Bytes = bytes
+    }
+    func violates(_ password: String) -> Bool {
+        maxUtf8Bytes == 72 && (password.utf8.count > 72 || password.unicodeScalars.contains { $0.value == 0 })
+    }
+}
+
 struct APIProblem: Error, LocalizedError {
     let status: Int
     let reason: String
+    let retryAfter: TimeInterval?
+    init(status: Int, reason: String, retryAfter: TimeInterval? = nil) {
+        self.status = status
+        self.reason = reason
+        self.retryAfter = retryAfter
+    }
     var errorDescription: String? {
         switch status {
         case 401: return "Неверные учётные данные или истекла сессия."
         case 403: return "Доступ ограничен сервером: \(reason)"
         case 409: return "Конфликт данных: \(reason)"
+        case 422 where reason == "password_policy_temporarily_unavailable":
+            return "Во время обновления сервера: до 72 байт UTF-8 (кириллица и emoji занимают несколько байтов), без нулевого символа. Сократите пароль или обновите требования."
+        case 429, 503: return "Сервер временно занят. Повторите вручную после ожидания."
         case -1: return reason
         default: return "Ошибка сервера (\(status)): \(reason)"
         }
@@ -386,6 +419,16 @@ struct APIProblem: Error, LocalizedError {
 }
 
 enum APIErrorDecoder {
+    static func retryAfter(_ header: String?, now: Date = Date()) -> TimeInterval {
+        let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 { return seconds }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = formatter.date(from: raw) { return max(0,date.timeIntervalSince(now)) }
+        return 2
+    }
     static func reason(from data: Data) -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return "Повторите попытку позже."

@@ -418,4 +418,91 @@ final class PubChatTests: XCTestCase {
         let problem = APIProblem(status: 403, reason: "account_access_restricted")
         XCTAssertTrue((problem.errorDescription ?? "").contains("account_access_restricted"))
     }
+
+    func testRegistrationPolicyByteLengthAndModeActivation() throws {
+        let compat = try JSONDecoder().decode(RegistrationPolicy.self, from: Data(#"{"max_characters":128,"max_utf8_bytes":72}"#.utf8))
+        let active = try JSONDecoder().decode(RegistrationPolicy.self, from: Data(#"{"max_characters":128,"max_utf8_bytes":null}"#.utf8))
+        XCTAssertThrowsError(try JSONDecoder().decode(RegistrationPolicy.self, from: Data(#"{"max_characters":128}"#.utf8)))
+        XCTAssertTrue(compat.violates(String(repeating:"я",count:37)))
+        XCTAssertTrue(compat.violates(String(repeating:"😀",count:19)))
+        XCTAssertFalse(active.violates(String(repeating:"😀",count:128)))
+        XCTAssertEqual(String(repeating:"😀",count:128).unicodeScalars.count,128)
+        XCTAssertEqual(String(repeating:"😀",count:128).utf8.count,512)
+    }
+
+    func testRetryAfterAndLocalizedCompatibilityFailure() {
+        let now=Date(timeIntervalSince1970:0)
+        XCTAssertEqual(APIErrorDecoder.retryAfter("2",now:now),2)
+        XCTAssertEqual(APIErrorDecoder.retryAfter("Thu, 01 Jan 1970 00:00:05 GMT",now:now),5)
+        XCTAssertEqual(APIErrorDecoder.retryAfter(nil,now:now),2)
+        XCTAssertTrue(APIProblem(status:422,reason:"password_policy_temporarily_unavailable").localizedDescription.contains("72 байт UTF-8"))
+        XCTAssertTrue(APIProblem(status:503,reason:"identity_busy",retryAfter:2).localizedDescription.contains("Повторите вручную"))
+    }
+
+    func testRealAdapterUnknownPolicyRetryAfterAndStalePolicy422() async throws {
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[AuthPolicyFixtureProtocol.self]
+        let session=URLSession(configuration:config)
+        defer { session.invalidateAndCancel() }
+        let older=PubChatAPI(baseURL:URL(string:"https://older.test")!,session:session)
+        let current=PubChatAPI(baseURL:URL(string:"https://current.test")!,session:session)
+        let oldPolicy=try await older.registrationPolicy()
+        XCTAssertNil(oldPolicy)
+        let policy=try await current.registrationPolicy()
+        XCTAssertEqual(policy?.maxUtf8Bytes,72)
+        do {
+            _ = try await current.login(identifier:"synthetic",password:"synthetic-password")
+            XCTFail("Expected temporary rejection")
+        } catch let problem as APIProblem {
+            XCTAssertEqual(problem.status,503)
+            XCTAssertEqual(problem.retryAfter,2)
+        }
+        let long=String(repeating:"😀",count:128)
+        do {
+            _ = try await current.register(RegisterPayload(handle:"synthetic",displayName:"Synthetic",password:long,email:nil,socialIntent:"open"))
+            XCTFail("Expected authoritative staged-policy rejection")
+        } catch let problem as APIProblem {
+            XCTAssertEqual(problem.status,422)
+            XCTAssertEqual(problem.reason,"password_policy_temporarily_unavailable")
+            XCTAssertTrue(problem.localizedDescription.contains("72 байт UTF-8"))
+        }
+    }
+}
+
+
+private final class AuthPolicyFixtureProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host?.hasSuffix(".test") == true
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        guard let url=request.url else { return }
+        let status: Int
+        var headers=["Content-Type":"application/json"]
+        let json: String
+        switch url.path {
+        case "/service/version":
+            status=200
+            json=url.host=="older.test" ? #"{"status":"ok"}"# : #"{"status":"ok","registration_policy":{"max_characters":128,"max_utf8_bytes":72}}"#
+        case "/csrf/get":
+            status=200
+            headers["Set-Cookie"]="XSRF-TOKEN=synthetic-proof; Path=/"
+            json = #"{"csrf_token":"synthetic-proof"}"#
+        case "/identity/v2/login":
+            status=503
+            headers["Retry-After"]="2"
+            json = #"{"detail":{"error_type":"identity_busy"}}"#
+        case "/identity/v2/register":
+            status=422
+            json = #"{"detail":{"error_type":"password_policy_temporarily_unavailable"}}"#
+        default:
+            status=404
+            json = "{}"
+        }
+        let response=HTTPURLResponse(url:url,statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers)!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }

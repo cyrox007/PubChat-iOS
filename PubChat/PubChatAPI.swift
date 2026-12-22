@@ -28,6 +28,15 @@ final class PubChatAPI {
         return (result, cookie)
     }
 
+    private struct RegistrationVersion: Decodable {
+        let registrationPolicy: RegistrationPolicy?
+        enum CodingKeys: String, CodingKey { case registrationPolicy = "registration_policy" }
+    }
+    func registrationPolicy() async throws -> RegistrationPolicy? {
+        let (version, _): (RegistrationVersion, String?) = try await request("GET", "/service/version")
+        return version.registrationPolicy
+    }
+
     private struct HandleAvailabilityResponse: Decodable {
         let available: Bool
     }
@@ -426,7 +435,7 @@ final class PubChatAPI {
             throw APIProblem(status: -1, reason: "Нет HTTP-ответа.")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw APIProblem(status: http.statusCode, reason: APIErrorDecoder.reason(from: data))
+            throw APIProblem(status: http.statusCode, reason: APIErrorDecoder.reason(from: data), retryAfter: [429,503].contains(http.statusCode) ? APIErrorDecoder.retryAfter(http.value(forHTTPHeaderField: "Retry-After")) : nil)
         }
         let proof = try JSONDecoder().decode(CSRFEnvelope.self, from: data).csrfToken
         // The server sets the same signed token as a cookie and returns its proof in JSON.
@@ -470,7 +479,7 @@ final class PubChatAPI {
             throw APIProblem(status: -1, reason: "Нет HTTP-ответа.")
         }
         guard (200..<300).contains(http.statusCode) else {
-            throw APIProblem(status: http.statusCode, reason: APIErrorDecoder.reason(from: data))
+            throw APIProblem(status: http.statusCode, reason: APIErrorDecoder.reason(from: data), retryAfter: [429,503].contains(http.statusCode) ? APIErrorDecoder.retryAfter(http.value(forHTTPHeaderField: "Retry-After")) : nil)
         }
         let result = try JSONDecoder().decode(T.self, from: data)
         return (result, Self.refreshCookie(from: http))

@@ -36,8 +36,8 @@ private struct AuthenticationView: View {
     private var passwordStrength: Int {
         guard !password.isEmpty else { return 0 }
         let characters = Array(password)
-        var score = password.count >= 8 ? 1 : 0
-        if password.count >= 12 { score += 1 }
+        var score = password.unicodeScalars.count >= 8 ? 1 : 0
+        if password.unicodeScalars.count >= 12 { score += 1 }
         if characters.contains(where: { $0.isLowercase }) &&
             characters.contains(where: { $0.isUppercase }) { score += 1 }
         if characters.contains(where: { $0.isNumber }) &&
@@ -61,7 +61,8 @@ private struct AuthenticationView: View {
     private var registrationReady: Bool {
         handle.range(of: "^[A-Za-z0-9_.]{3,32}$", options: .regularExpression) != nil &&
             handleAvailability != false && !checkingHandle && emailValid &&
-            password.count >= 8 && password.count <= 128 && passwordsMatch
+            password.unicodeScalars.count >= 8 && password.unicodeScalars.count <= 128 && passwordsMatch &&
+            session.registrationPolicy?.violates(password) != true
     }
 
     private let intents = [
@@ -98,6 +99,7 @@ private struct AuthenticationView: View {
                         Text("Регистрация").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    .task(id: registering) { if registering { await session.loadRegistrationPolicy() } }
                 }
 
                 Section(registering ? "Создать Persona" : "Войти в PubChat") {
@@ -169,8 +171,19 @@ private struct AuthenticationView: View {
                                 .accessibilityLabel("Надёжность пароля")
                             Text("Надёжность: " + ["Не задана", "Низкая", "Средняя", "Хорошая", "Высокая"][passwordStrength])
                                 .font(.caption).foregroundStyle(.secondary)
-                            if !password.isEmpty && password.count < 8 {
+                            if !password.isEmpty && password.unicodeScalars.count < 8 {
                                 Text("Минимум 8 символов").font(.caption).foregroundStyle(.red)
+                            }
+                            if session.registrationPolicy?.maxUtf8Bytes == 72 {
+                                Text("До 72 байт UTF-8, без нулевого символа. Сейчас \(password.utf8.count) байт; кириллица и emoji занимают несколько байтов.")
+                                    .font(.caption).foregroundStyle(session.registrationPolicy?.violates(password) == true ? Color.red : Color.secondary)
+                                if session.registrationPolicy?.violates(password) == true {
+                                    Button("Обновить требования сервера") { Task { await session.loadRegistrationPolicy() } }
+                                }
+                            } else if session.registrationPolicy == nil {
+                                Text("От 8 до 128 символов. Требование сервера пока не подтверждено.").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("От 8 до 128 символов").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         SecureField("Повтор пароля", text: $passwordConfirmation)
@@ -208,13 +221,13 @@ private struct AuthenticationView: View {
                             if session.isBusy {
                                 ProgressView()
                             } else {
-                                Text(registering ? "Создать аккаунт" : "Войти").bold()
+                                Text(session.authRetrySeconds > 0 ? "Повторить через \(session.authRetrySeconds) с" : registering ? "Создать аккаунт" : "Войти").bold()
                             }
                             Spacer()
                         }
                     }
                     .disabled(
-                        session.isBusy ||
+                        session.isBusy || session.authRetrySeconds > 0 ||
                         password.isEmpty ||
                         (registering ? !registrationReady : identifier.isEmpty)
                     )
