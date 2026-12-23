@@ -395,6 +395,44 @@ struct RegistrationPolicy: Decodable, Equatable {
     }
 }
 
+/// Ephemeral authentication fields; never encoded or saved in UserDefaults/Keychain.
+struct AuthFormDraft {
+    var registering=false
+    var identifier=""
+    var handle=""
+    var displayName=""
+    var email=""
+    var password=""
+    var passwordConfirmation=""
+    var intent="open"
+
+    var passwordsMatch:Bool {
+        !passwordConfirmation.isEmpty && password.utf8.elementsEqual(passwordConfirmation.utf8)
+    }
+    var emailValid:Bool {
+        let candidate=email.trimmingCharacters(in:.whitespacesAndNewlines)
+        return candidate.isEmpty || (candidate.count<=254 &&
+            candidate.range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil)
+    }
+    func canSubmit(policy:RegistrationPolicy?,handleAvailable:Bool?,checkingHandle:Bool)->Bool {
+        if registering {
+            return handle.range(of:"^[A-Za-z0-9_.]{3,32}$",options:.regularExpression) != nil &&
+                handleAvailable != false && !checkingHandle && emailValid &&
+                (8...128).contains(password.unicodeScalars.count) && passwordsMatch &&
+                policy?.violates(password) != true
+        }
+        let trimmed=identifier.trimmingCharacters(in:.whitespacesAndNewlines)
+        return !trimmed.isEmpty && identifier.unicodeScalars.count<=255 &&
+            !password.isEmpty && password.unicodeScalars.count<=128
+    }
+    mutating func selectMode(_ registering:Bool) {
+        guard self.registering != registering else { return }
+        self.registering=registering
+        password=""
+        passwordConfirmation=""
+    }
+}
+
 struct APIProblem: Error, LocalizedError {
     let status: Int
     let reason: String
@@ -420,14 +458,22 @@ struct APIProblem: Error, LocalizedError {
 
 enum APIErrorDecoder {
     static func retryAfter(_ header: String?, now: Date = Date()) -> TimeInterval {
-        let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let seconds = TimeInterval(raw), seconds.isFinite, seconds >= 0 { return seconds }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
-        if let date = formatter.date(from: raw) { return max(0,date.timeIntervalSince(now)) }
-        return 2
+        let raw=header?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+        let maxMillis:TimeInterval=2_147_483_647
+        if raw.range(of:"^[0-9]+$",options:.regularExpression) != nil {
+            guard let seconds=UInt64(raw), seconds<=2_147_483 else { return 2 }
+            return TimeInterval(seconds)
+        }
+        guard raw.range(of:"^[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$",options:.regularExpression) != nil else { return 2 }
+        let formatter=DateFormatter()
+        formatter.locale=Locale(identifier:"en_US_POSIX")
+        formatter.calendar=Calendar(identifier:.gregorian)
+        formatter.timeZone=TimeZone(secondsFromGMT:0)
+        formatter.dateFormat="EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        formatter.isLenient=false
+        guard let date=formatter.date(from:raw),formatter.string(from:date)==raw else { return 2 }
+        let remaining=max(0,date.timeIntervalSince(now))
+        return remaining.isFinite && remaining<=maxMillis/1000 ? remaining : 2
     }
     static func reason(from data: Data) -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {

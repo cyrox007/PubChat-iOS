@@ -53,3 +53,8 @@ keys в репозитории. Приложение использует сер
 
 [Матрица паритета](docs/PARITY_MATRIX.md) содержит список всех этапов
 трёхклиентной разработки.
+
+
+## R25 — управление формой регистрации и входа
+
+SessionViewModel хранит временную AuthFormDraft только в памяти (не сериализуется), сохраняет её при обычной SwiftUI recreation и ошибке, очищает пароль при смене режима/успешной сессии. Generation/cancellation + authoritative 422 исключают stale registration policy; старый сервер остаётся unknown. Deadline systemUptime и сам guard submit защищены от wall clock/задержки UI; целые seconds или canonical IMF-fixdate GMT, malformed/overflow >2^31−1 ms fallback2, прошедшая дата0; только ручное действие. Unicode scalars 8–128, byte compatibility72/NUL, confirmation — точные UTF8 bytes. Реальный REST adapter/URLProtocol + SessionViewModel tests, production SecureStore default неизменен; simulator не равен физическому устройству. Слияние после backend/Web #188 и Android #102, только по решению владельца.

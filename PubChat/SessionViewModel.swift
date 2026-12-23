@@ -15,42 +15,79 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var spaceCategoryError: String?
     @Published private(set) var people: [Person] = []
     @Published private(set) var isBusy = false
+    @Published var authForm = AuthFormDraft()
     @Published private(set) var registrationPolicy: RegistrationPolicy?
     @Published private(set) var authRetrySeconds = 0
     private var policyGeneration = 0
     private var retryTask: Task<Void,Never>?
+    private var authRetryDeadline:TimeInterval=0
+    private let monotonicNow:()->TimeInterval
+
+    func selectAuthMode(_ registering:Bool) {
+        guard state == .signedOut,!isBusy,authForm.registering != registering else { return }
+        policyGeneration += 1
+        authForm.selectMode(registering)
+    }
 
     func loadRegistrationPolicy() async {
+        guard state == .signedOut,authForm.registering else { return }
         policyGeneration += 1
         let generation = policyGeneration
         let policy = try? await api.registrationPolicy()
-        if generation == policyGeneration { registrationPolicy = policy }
+        guard !Task.isCancelled,state == .signedOut,authForm.registering,
+              generation == policyGeneration else { return }
+        registrationPolicy=policy
+    }
+
+    func refreshAuthCooldown() {
+        authRetrySeconds=Int(min(Double(Int.max/2),max(0,ceil(authRetryDeadline-monotonicNow()))))
     }
 
     private func startAuthCooldown(_ duration: TimeInterval) {
         retryTask?.cancel()
-        let deadline = ProcessInfo.processInfo.systemUptime + duration
-        authRetrySeconds = Int(min(Double(Int.max/2),max(0,ceil(duration))))
+        let safeDuration = duration.isFinite && duration>=0 && duration<=2_147_483.647 ? duration : 2
+        authRetryDeadline=max(authRetryDeadline,monotonicNow()+safeDuration)
+        refreshAuthCooldown()
         retryTask = Task { [weak self] in
             while !Task.isCancelled {
-                let remaining = Int(min(Double(Int.max/2),max(0,ceil(deadline-ProcessInfo.processInfo.systemUptime))))
                 guard let self else { break }
-                self.authRetrySeconds = remaining
-                if remaining == 0 { break }
-                try? await Task.sleep(for: .milliseconds(250))
+                self.refreshAuthCooldown()
+                if self.authRetrySeconds==0 { break }
+                try? await Task.sleep(for:.milliseconds(250))
             }
         }
     }
+
+    func authFormCanSubmit(handleAvailable:Bool?,checkingHandle:Bool)->Bool {
+        state == .signedOut && !isBusy && monotonicNow()>=authRetryDeadline &&
+            authForm.canSubmit(policy:registrationPolicy,handleAvailable:handleAvailable,checkingHandle:checkingHandle)
+    }
+
+    func submitAuthForm(handleAvailable:Bool?,checkingHandle:Bool) async {
+        guard authFormCanSubmit(handleAvailable:handleAvailable,checkingHandle:checkingHandle) else { return }
+        let form=authForm
+        if form.registering {
+            await signUp(handle:form.handle, displayName:form.displayName.isEmpty ? form.handle : form.displayName,
+                         email:form.email,password:form.password,intent:form.intent)
+        } else {
+            await signIn(identifier:form.identifier,password:form.password)
+        }
+    }
+
     @Published private(set) var isLoadingDirectory = false
     @Published private(set) var directoryError: String?
     @Published var errorMessage: String?
     @Published private(set) var nativePushStatus: String?
     @Published private(set) var nativePushEnabled = false
 
-    private let api = PubChatAPI()
+    private let api:PubChatAPI
 
-    init() {
-        Task { await restore() }
+    init(api:PubChatAPI=PubChatAPI(), restoreSession:Bool=true,
+         monotonicNow:@escaping ()->TimeInterval={ProcessInfo.processInfo.systemUptime}) {
+        self.api=api
+        self.monotonicNow=monotonicNow
+        if restoreSession { Task { await restore() } }
+        else { state = .signedOut }
     }
 
     func signIn(identifier: String, password: String) async {
@@ -73,17 +110,20 @@ final class SessionViewModel: ObservableObject {
     private func performAuthentication(
         _ action: () async throws -> (IdentityEnvelope, String)
     ) async {
-        guard !isBusy, authRetrySeconds == 0 else { return }
+        guard state == .signedOut, !isBusy, monotonicNow()>=authRetryDeadline else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
         do {
             let (identity, cookie) = try await action()
+            try Task.checkCancellation()
+            guard state == .signedOut else { return }
             try completeAuthentication(identity, refreshCookie: cookie)
         } catch {
+            guard !Task.isCancelled,state == .signedOut else { return }
             if let problem = error as? APIProblem {
                 if [429,503].contains(problem.status) { startAuthCooldown(problem.retryAfter ?? 2) }
-                if problem.reason == "password_policy_temporarily_unavailable" {
+                if problem.status==422 && problem.reason == "password_policy_temporarily_unavailable" {
                     policyGeneration += 1
                     registrationPolicy = RegistrationPolicy(maxUtf8Bytes: 72)
                 }
@@ -102,6 +142,9 @@ final class SessionViewModel: ObservableObject {
             throw APIProblem(status: -1, reason: "Ответ сервера не содержит полноценной сессии.")
         }
         SecureStore.saveSession(accessToken: token, refreshCookie: refreshCookie)
+        authForm=AuthFormDraft()
+        policyGeneration += 1
+        registrationPolicy=nil
         identity = payload
         state = .signedIn
         nativePushEnabled = false // A stored opt-in is not a verified current APNs registration.
@@ -423,6 +466,9 @@ final class SessionViewModel: ObservableObject {
         spaces = []
         people = []
         errorMessage = nil
+        authForm=AuthFormDraft()
+        policyGeneration += 1
+        registrationPolicy=nil
         state = .signedOut
         isBusy = false
     }

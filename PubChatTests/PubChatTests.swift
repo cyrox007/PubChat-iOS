@@ -469,6 +469,172 @@ final class PubChatTests: XCTestCase {
             XCTAssertTrue(problem.localizedDescription.contains("72 байт UTF-8"))
         }
     }
+
+    func testR25StrictRetryAfterAndUnicodeForm() {
+        let now=Date(timeIntervalSince1970:0)
+        let values:[(String?,TimeInterval)]=[
+            ("0",0),("5",5),(" 0003 ",3),("Thu, 01 Jan 1970 00:00:05 GMT",5),
+            ("Wed, 31 Dec 1969 23:59:59 GMT",0),("Fri, 30 Feb 2024 00:00:00 GMT",2),
+            ("Fri, 01 Jan 1970 00:00:05 GMT",2),("Thu, 01 Jan 1970 00:00:05 GMT junk",2),
+            ("-1",2),("+3",2),("1.5",2),("1e3",2),("999999999999999999999",2),
+            ("2147484",2),("2147483",2147483),(nil,2),("12junk",2),
+        ]
+        for (raw,expected) in values { XCTAssertEqual(APIErrorDecoder.retryAfter(raw,now:now),expected) }
+        let compat=RegistrationPolicy(maxUtf8Bytes:72)
+        for n in [71,72,73,127,128,129] {
+            let value=String(repeating:"a",count:n)
+            XCTAssertEqual(value.unicodeScalars.count,n)
+            XCTAssertEqual(value.utf8.count,n)
+            XCTAssertEqual(compat.violates(value),n>72)
+        }
+        XCTAssertEqual(String(repeating:"е\u{0301}",count:64).unicodeScalars.count,128)
+        XCTAssertEqual(String(repeating:"😀",count:128).unicodeScalars.count,128)
+        XCTAssertEqual(String(repeating:"😀",count:18).utf8.count,72)
+        XCTAssertFalse(compat.violates(String(repeating:"я",count:36)))
+        XCTAssertTrue(compat.violates("abcdefgh\u{0}"))
+        XCTAssertFalse(RegistrationPolicy(maxUtf8Bytes:nil).violates("abcdefgh\u{0}"))
+        var form=AuthFormDraft()
+        form.selectMode(true)
+        form.handle="synthetic"
+        form.password="é1234567"
+        form.passwordConfirmation="e\u{0301}1234567"
+        XCTAssertFalse(form.passwordsMatch) // Swift String equality alone is canonically equivalent.
+        form.password=String(repeating:"😀",count:128)
+        form.passwordConfirmation=form.password
+        XCTAssertTrue(form.canSubmit(policy:nil,handleAvailable:true,checkingHandle:false))
+        form.password += "😀"
+        form.passwordConfirmation=form.password
+        XCTAssertFalse(form.canSubmit(policy:nil,handleAvailable:true,checkingHandle:false))
+    }
+
+    @MainActor
+    func testR25SessionViewModelRealAdapterPolicyAndManualRetry() async throws {
+        let fixture=R25AuthFixtureState.shared
+        fixture.reset()
+        let config=URLSessionConfiguration.ephemeral
+        config.protocolClasses=[R25AuthFixtureProtocol.self]
+        let transport=URLSession(configuration:config)
+        defer { fixture.releaseHeld();transport.invalidateAndCancel() }
+        let api=PubChatAPI(baseURL:URL(string:"https://r25.test")!,session:transport,
+                           deviceID:{"00000000-0000-4000-8000-000000000001"})
+        var monotonic:TimeInterval=100
+        // No real Keychain access in unsigned simulator; production default
+        // still restores and stores through SecureStore.
+        let vm=SessionViewModel(api:api,restoreSession:false,monotonicNow:{monotonic})
+        vm.selectAuthMode(true)
+        vm.authForm.handle="synthetic"
+        vm.authForm.displayName="Synthetic"
+        let secret=String(repeating:"😀",count:128)
+        vm.authForm.password=secret
+        vm.authForm.passwordConfirmation=secret
+        fixture.enqueuePolicy(#"{"status":"ok"}"#)
+        await vm.loadRegistrationPolicy()
+        XCTAssertNil(vm.registrationPolicy)
+        XCTAssertTrue(vm.authFormCanSubmit(handleAvailable:true,checkingHandle:false))
+        let active = #"{"registration_policy":{"max_characters":128,"max_utf8_bytes":null}}"#
+        let compat = #"{"registration_policy":{"max_characters":128,"max_utf8_bytes":72}}"#
+        func waitHeld() async throws {
+            for _ in 0..<200 {
+                if fixture.hasHeld { return }
+                try await Task.sleep(for:.milliseconds(10))
+            }
+            XCTFail("controlled policy response did not arrive")
+            throw CancellationError()
+        }
+        // Real URLSession/URLProtocol responses B then A; stale A is ignored.
+        fixture.enqueuePolicy(active,hold:true)
+        let a=Task { await vm.loadRegistrationPolicy() }
+        try await waitHeld()
+        fixture.enqueuePolicy(compat)
+        await vm.loadRegistrationPolicy()
+        fixture.releaseHeld()
+        await a.value
+        XCTAssertEqual(vm.registrationPolicy?.maxUtf8Bytes,72)
+
+        fixture.enqueuePolicy(active)
+        await vm.loadRegistrationPolicy()
+        XCTAssertTrue(vm.authFormCanSubmit(handleAvailable:true,checkingHandle:false))
+        fixture.enqueuePolicy(active,hold:true)
+        let late=Task { await vm.loadRegistrationPolicy() }
+        try await waitHeld()
+        await vm.submitAuthForm(handleAvailable:true,checkingHandle:false)
+        XCTAssertEqual(fixture.registrationCount,1)
+        XCTAssertEqual(vm.registrationPolicy?.maxUtf8Bytes,72)
+        fixture.releaseHeld()
+        await late.value
+        XCTAssertEqual(vm.registrationPolicy?.maxUtf8Bytes,72)
+        XCTAssertEqual(Data(vm.authForm.password.utf8),Data(secret.utf8))
+        XCTAssertFalse(vm.authFormCanSubmit(handleAvailable:true,checkingHandle:false))
+
+        fixture.enqueuePolicy(active)
+        await vm.loadRegistrationPolicy()
+        // 429/503 cause a shared, monotonic cooldown; no auto request.
+        let click1=Task { await vm.submitAuthForm(handleAvailable:true,checkingHandle:false) }
+        let click2=Task { await vm.submitAuthForm(handleAvailable:true,checkingHandle:false) }
+        await click1.value
+        await click2.value
+        XCTAssertEqual(fixture.registrationCount,2)
+        XCTAssertEqual(vm.authRetrySeconds,2)
+        XCTAssertEqual(vm.authForm.password,secret)
+        await vm.submitAuthForm(handleAvailable:true,checkingHandle:false)
+        XCTAssertEqual(fixture.registrationCount,2)
+        monotonic+=1.99
+        vm.refreshAuthCooldown()
+        XCTAssertFalse(vm.authFormCanSubmit(handleAvailable:true,checkingHandle:false))
+        monotonic+=0.02
+        vm.refreshAuthCooldown() // simulated resume / new View reads same model
+        XCTAssertTrue(vm.authFormCanSubmit(handleAvailable:true,checkingHandle:false))
+        XCTAssertEqual(fixture.registrationCount,2)
+        await vm.submitAuthForm(handleAvailable:true,checkingHandle:false)
+        XCTAssertEqual(fixture.registrationCount,3)
+        XCTAssertEqual(vm.authRetrySeconds,2)
+        monotonic+=2
+        vm.refreshAuthCooldown()
+        XCTAssertEqual(fixture.registrationCount,3)
+        await vm.submitAuthForm(handleAvailable:true,checkingHandle:false)
+        XCTAssertEqual(fixture.registrationCount,4)
+        XCTAssertEqual(fixture.registrationPasswords.map{Data($0.utf8)},Array(repeating:Data(secret.utf8),count:4))
+        XCTAssertEqual(vm.authForm.password,secret)
+
+        // Old task that completed after leaving the mode cannot mutate current form.
+        fixture.enqueuePolicy(compat,hold:true)
+        let cancelled=Task { await vm.loadRegistrationPolicy() }
+        try await waitHeld()
+        vm.selectAuthMode(false)
+        XCTAssertEqual(vm.authForm.password,"")
+        vm.selectAuthMode(true)
+        fixture.enqueuePolicy(active)
+        await vm.loadRegistrationPolicy()
+        fixture.releaseHeld()
+        await cancelled.value
+        XCTAssertEqual(vm.registrationPolicy,RegistrationPolicy(maxUtf8Bytes:nil))
+        fixture.enqueuePolicy(compat,hold:true)
+        let leaving=Task { await vm.loadRegistrationPolicy() }
+        try await waitHeld()
+        leaving.cancel()
+        fixture.releaseHeld()
+        await leaving.value
+        XCTAssertEqual(vm.registrationPolicy,RegistrationPolicy(maxUtf8Bytes:nil))
+
+        // Actual login adapter and shared cooldown across modes.
+        vm.selectAuthMode(false)
+        vm.authForm.identifier="legacy"
+        vm.authForm.password="  "
+        await vm.submitAuthForm(handleAvailable:nil,checkingHandle:false)
+        XCTAssertEqual(fixture.loginCount,1)
+        XCTAssertEqual(vm.authRetrySeconds,3)
+        XCTAssertEqual(vm.authForm.password,"  ")
+        await vm.submitAuthForm(handleAvailable:nil,checkingHandle:false)
+        XCTAssertEqual(fixture.loginCount,1)
+        vm.selectAuthMode(true)
+        XCTAssertEqual(vm.authRetrySeconds,3)
+        XCTAssertEqual(vm.authForm.password,"")
+        monotonic+=3.01
+        vm.refreshAuthCooldown()
+        XCTAssertEqual(vm.authRetrySeconds,0)
+        XCTAssertEqual(fixture.loginCount,1)
+    }
+
 }
 
 
@@ -506,5 +672,78 @@ private final class AuthPolicyFixtureProtocol: URLProtocol {
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         client?.urlProtocol(self,didLoad:Data(json.utf8))
         client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+
+private final class R25AuthFixtureState: @unchecked Sendable {
+    static let shared=R25AuthFixtureState()
+    private let lock=NSLock()
+    private var plans:[(String,Bool)]=[]
+    private var held:(()->Void)?
+    private var registerPasswords:[String]=[]
+    private var logins=0
+    var registrationCount:Int { lock.lock();defer{lock.unlock()};return registerPasswords.count }
+    var registrationPasswords:[String] { lock.lock();defer{lock.unlock()};return registerPasswords }
+    var loginCount:Int { lock.lock();defer{lock.unlock()};return logins }
+    var hasHeld:Bool { lock.lock();defer{lock.unlock()};return held != nil }
+    func reset(){ lock.lock();defer{lock.unlock()};plans=[];held=nil;registerPasswords=[];logins=0 }
+    func enqueuePolicy(_ json:String,hold:Bool=false){lock.lock();defer{lock.unlock()};plans.append((json,hold))}
+    func nextPolicy()->(String,Bool) {lock.lock();defer{lock.unlock()};return plans.isEmpty ? ("{}",false) : plans.removeFirst()}
+    func hold(_ action:@escaping ()->Void){lock.lock();defer{lock.unlock()};held=action}
+    func releaseHeld(){lock.lock();let action=held;held=nil;lock.unlock();action?()}
+    func register(_ password:String)->Int {lock.lock();defer{lock.unlock()};registerPasswords.append(password);return registerPasswords.count}
+    func login(){lock.lock();defer{lock.unlock()};logins+=1}
+}
+
+private final class R25AuthFixtureProtocol: URLProtocol, @unchecked Sendable {
+    private let stopLock=NSLock()
+    private var stopped=false
+    override class func canInit(with request:URLRequest)->Bool {request.url?.host=="r25.test"}
+    override class func canonicalRequest(for request:URLRequest)->URLRequest {request}
+    override func stopLoading(){stopLock.lock();stopped=true;stopLock.unlock()}
+    private func bodyPassword()->String {
+        var data=request.httpBody ?? Data()
+        if data.isEmpty,let stream=request.httpBodyStream {
+            stream.open();defer{stream.close()}
+            var buffer=[UInt8](repeating:0,count:1024)
+            while true {
+                let read=stream.read(&buffer,maxLength:1024)
+                if read<=0 {break}
+                data.append(contentsOf:buffer.prefix(read))
+            }
+        }
+        guard let json=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any] else{return ""}
+        return json["password"] as? String ?? ""
+    }
+    private func deliver(_ status:Int,_ headers:[String:String],_ json:String){
+        stopLock.lock();let cancelled=stopped;stopLock.unlock()
+        guard !cancelled,let url=request.url else{return}
+        let response=HTTPURLResponse(url:url,statusCode:status,httpVersion:"HTTP/1.1",headerFields:headers)!
+        client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
+        client?.urlProtocol(self,didLoad:Data(json.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func startLoading(){
+        let fixture=R25AuthFixtureState.shared
+        var headers=["Content-Type":"application/json","Cache-Control":"no-store"]
+        switch request.url?.path {
+        case "/service/version":
+            let (json,hold)=fixture.nextPolicy()
+            if hold {let responseHeaders=headers;fixture.hold{[weak self] in self?.deliver(200,responseHeaders,json)}}
+            else {deliver(200,headers,json)}
+        case "/csrf/get":
+            headers["Set-Cookie"]="XSRF-TOKEN=synthetic-proof; Path=/"
+            deliver(200,headers,#"{"csrf_token":"synthetic-proof"}"#)
+        case "/identity/v2/register":
+            let count=fixture.register(bodyPassword())
+            if count==1 {deliver(422,headers,#"{"detail":{"error_type":"password_policy_temporarily_unavailable"}}"#)}
+            else if count==2 {headers["Retry-After"]="2";deliver(429,headers,#"{"detail":{"error_type":"rate_limited"}}"#)}
+            else if count==3 {headers["Retry-After"]="invalid";deliver(503,headers,#"{"detail":{"error_type":"identity_busy"}}"#)}
+            else {deliver(409,headers,#"{"detail":{"error_type":"registration_conflict"}}"#)}
+        case "/identity/v2/login":
+            fixture.login();headers["Retry-After"]="3";deliver(503,headers,#"{"detail":{"error_type":"identity_busy"}}"#)
+        default:deliver(404,headers,"{}")
+        }
     }
 }
