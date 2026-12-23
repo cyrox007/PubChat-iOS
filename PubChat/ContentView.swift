@@ -21,23 +21,17 @@ struct ContentView: View {
 
 private struct AuthenticationView: View {
     @EnvironmentObject private var session: SessionViewModel
-    @State private var registering = false
-    @State private var identifier = ""
-    @State private var handle = ""
-    @State private var displayName = ""
-    @State private var email = ""
-    @State private var password = ""
-    @State private var passwordConfirmation = ""
+    @Environment(\.scenePhase) private var scenePhase
     @State private var handleAvailability: Bool?
     @State private var checkingHandle = false
     @State private var handleCheckFailed = false
-    @State private var intent = "open"
+    private var form: AuthFormDraft { session.authForm }
 
     private var passwordStrength: Int {
-        guard !password.isEmpty else { return 0 }
-        let characters = Array(password)
-        var score = password.count >= 8 ? 1 : 0
-        if password.count >= 12 { score += 1 }
+        guard !form.password.isEmpty else { return 0 }
+        let characters = Array(form.password)
+        var score = form.password.unicodeScalars.count >= 8 ? 1 : 0
+        if form.password.unicodeScalars.count >= 12 { score += 1 }
         if characters.contains(where: { $0.isLowercase }) &&
             characters.contains(where: { $0.isUppercase }) { score += 1 }
         if characters.contains(where: { $0.isNumber }) &&
@@ -45,23 +39,6 @@ private struct AuthenticationView: View {
             score += 1
         }
         return score
-    }
-
-    private var passwordsMatch: Bool {
-        !passwordConfirmation.isEmpty && password == passwordConfirmation
-    }
-
-    private var emailValid: Bool {
-        let candidate = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        if candidate.isEmpty { return true }
-        return candidate.count <= 254 &&
-            candidate.range(of: "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", options: .regularExpression) != nil
-    }
-
-    private var registrationReady: Bool {
-        handle.range(of: "^[A-Za-z0-9_.]{3,32}$", options: .regularExpression) != nil &&
-            handleAvailability != false && !checkingHandle && emailValid &&
-            password.count >= 8 && password.count <= 128 && passwordsMatch
     }
 
     private let intents = [
@@ -93,23 +70,25 @@ private struct AuthenticationView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 12)
-                    Picker("Действие", selection: $registering) {
+                    Picker("Действие", selection: Binding(get:{form.registering},set:{session.selectAuthMode($0)})) {
                         Text("Вход").tag(false)
                         Text("Регистрация").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    .disabled(session.isBusy)
+                    .task(id:form.registering) { if form.registering { await session.loadRegistrationPolicy() } }
                 }
 
-                Section(registering ? "Создать Persona" : "Войти в PubChat") {
-                    if registering {
-                        TextField("Handle", text: $handle)
+                Section(form.registering ? "Создать Persona" : "Войти в PubChat") {
+                    if form.registering {
+                        TextField("Handle", text: $session.authForm.handle)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .task(id: handle) {
+                            .task(id:form.handle) {
                                 handleAvailability = nil
                                 handleCheckFailed = false
                                 checkingHandle = false
-                                let candidate = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+                                let candidate = form.handle.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard candidate.range(of: "^[A-Za-z0-9_.]{3,32}$",
                                     options: .regularExpression) != nil else { return }
                                 checkingHandle = true
@@ -118,14 +97,15 @@ private struct AuthenticationView: View {
                                     try Task.checkCancellation()
                                     let available = try await PubChatAPI().isHandleAvailable(candidate)
                                     try Task.checkCancellation()
-                                    if handle == candidate {
+                                    if form.registering && form.handle == candidate {
                                         handleAvailability = available
                                         checkingHandle = false
                                     }
                                 } catch is CancellationError {
                                     // A newer input superseded this request.
                                 } catch {
-                                    if handle == candidate {
+                                    guard !Task.isCancelled else { return }
+                                    if form.registering && form.handle == candidate {
                                         handleCheckFailed = true
                                         checkingHandle = false
                                     }
@@ -141,47 +121,59 @@ private struct AuthenticationView: View {
                             Text("Не удалось проверить; окончательная проверка при регистрации")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
-                        TextField("Отображаемое имя", text: $displayName)
-                        TextField("Email (необязательно)", text: $email)
+                        TextField("Отображаемое имя", text: $session.authForm.displayName)
+                        TextField("Email (необязательно)", text: $session.authForm.email)
                             .textContentType(.emailAddress)
                             .keyboardType(.emailAddress)
                             .textInputAutocapitalization(.never)
-                        if !email.isEmpty {
-                            Text(emailValid ? "✓ Формат email корректен" : "Проверьте формат email")
+                        if !form.email.isEmpty {
+                            Text(form.emailValid ? "✓ Формат email корректен" : "Проверьте формат email")
                                 .font(.caption)
-                                .foregroundStyle(emailValid ? .green : .red)
+                                .foregroundStyle(form.emailValid ? .green : .red)
                         }
-                        Picker("Цель общения", selection: $intent) {
+                        Picker("Цель общения", selection: $session.authForm.intent) {
                             ForEach(intents.indices, id: \.self) { index in
                                 Text(intents[index].1).tag(intents[index].0)
                             }
                         }
                     } else {
-                        TextField("Handle или email", text: $identifier)
+                        TextField("Handle или email", text: $session.authForm.identifier)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
-                    SecureField("Пароль", text: $password)
-                        .textContentType(registering ? .newPassword : .password)
-                    if registering {
+                    SecureField("Пароль", text: $session.authForm.password)
+                        .textContentType(form.registering ? .newPassword : .password)
+                    if form.registering {
                         VStack(alignment: .leading, spacing: 6) {
                             ProgressView(value: Double(passwordStrength), total: 4)
                                 .accessibilityLabel("Надёжность пароля")
                             Text("Надёжность: " + ["Не задана", "Низкая", "Средняя", "Хорошая", "Высокая"][passwordStrength])
                                 .font(.caption).foregroundStyle(.secondary)
-                            if !password.isEmpty && password.count < 8 {
+                            if !form.password.isEmpty && form.password.unicodeScalars.count < 8 {
                                 Text("Минимум 8 символов").font(.caption).foregroundStyle(.red)
                             }
+                            if session.registrationPolicy?.maxUtf8Bytes == 72 {
+                                Text("До 72 байт UTF-8, без нулевого символа. Сейчас \(form.password.utf8.count) байт; кириллица и emoji занимают несколько байтов.")
+                                    .font(.caption).foregroundStyle(session.registrationPolicy?.violates(form.password) == true ? Color.red : Color.secondary)
+                                if session.registrationPolicy?.violates(form.password) == true {
+                                    Button("Обновить требования сервера") { Task { await session.loadRegistrationPolicy() } }
+                                }
+                            } else if session.registrationPolicy == nil {
+                                Text("От 8 до 128 символов. Требование сервера пока не подтверждено.").font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Text("От 8 до 128 символов").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
-                        SecureField("Повтор пароля", text: $passwordConfirmation)
+                        SecureField("Повтор пароля", text: $session.authForm.passwordConfirmation)
                             .textContentType(.newPassword)
-                        if !passwordConfirmation.isEmpty {
-                            Text(passwordsMatch ? "✓ Пароли совпадают" : "Пароли не совпадают")
+                        if !form.passwordConfirmation.isEmpty {
+                            Text(form.passwordsMatch ? "✓ Пароли совпадают" : "Пароли не совпадают")
                                 .font(.caption)
-                                .foregroundStyle(passwordsMatch ? .green : .red)
+                                .foregroundStyle(form.passwordsMatch ? .green : .red)
                         }
                     }
                 }
+                .disabled(session.isBusy)
 
                 if let error = session.errorMessage {
                     Section { Text(error).foregroundStyle(.red) }
@@ -189,38 +181,25 @@ private struct AuthenticationView: View {
 
                 Section {
                     Button {
-                        Task {
-                            if registering {
-                                await session.signUp(
-                                    handle: handle,
-                                    displayName: displayName.isEmpty ? handle : displayName,
-                                    email: email,
-                                    password: password,
-                                    intent: intent
-                                )
-                            } else {
-                                await session.signIn(identifier: identifier, password: password)
-                            }
-                        }
+                        Task { await session.submitAuthForm(handleAvailable:handleAvailability,checkingHandle:checkingHandle) }
                     } label: {
                         HStack {
                             Spacer()
                             if session.isBusy {
                                 ProgressView()
                             } else {
-                                Text(registering ? "Создать аккаунт" : "Войти").bold()
+                                Text(session.authRetrySeconds > 0 ? "Повторить через \(session.authRetrySeconds) с" : form.registering ? "Создать аккаунт" : "Войти").bold()
                             }
                             Spacer()
                         }
                     }
-                    .disabled(
-                        session.isBusy ||
-                        password.isEmpty ||
-                        (registering ? !registrationReady : identifier.isEmpty)
-                    )
+                    .disabled(!session.authFormCanSubmit(handleAvailable:handleAvailability,checkingHandle:checkingHandle))
+
                 }
             }
             .navigationTitle("Добро пожаловать")
+            .onAppear { session.refreshAuthCooldown() }
+            .onChange(of:scenePhase) { _,phase in if phase == .active { session.refreshAuthCooldown() } }
         }
     }
 }
