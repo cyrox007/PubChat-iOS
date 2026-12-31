@@ -27,7 +27,42 @@ private struct AuthenticationView: View {
     @State private var displayName = ""
     @State private var email = ""
     @State private var password = ""
+    @State private var passwordConfirmation = ""
+    @State private var handleAvailability: Bool?
+    @State private var checkingHandle = false
+    @State private var handleCheckFailed = false
     @State private var intent = "open"
+
+    private var passwordStrength: Int {
+        guard !password.isEmpty else { return 0 }
+        let characters = Array(password)
+        var score = password.count >= 8 ? 1 : 0
+        if password.count >= 12 { score += 1 }
+        if characters.contains(where: { $0.isLowercase }) &&
+            characters.contains(where: { $0.isUppercase }) { score += 1 }
+        if characters.contains(where: { $0.isNumber }) &&
+            characters.contains(where: { !$0.isLetter && !$0.isNumber && !$0.isWhitespace }) {
+            score += 1
+        }
+        return score
+    }
+
+    private var passwordsMatch: Bool {
+        !passwordConfirmation.isEmpty && password == passwordConfirmation
+    }
+
+    private var emailValid: Bool {
+        let candidate = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.isEmpty { return true }
+        return candidate.count <= 254 &&
+            candidate.range(of: "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", options: .regularExpression) != nil
+    }
+
+    private var registrationReady: Bool {
+        handle.range(of: "^[A-Za-z0-9_.]{3,32}$", options: .regularExpression) != nil &&
+            handleAvailability != false && !checkingHandle && emailValid &&
+            password.count >= 8 && password.count <= 128 && passwordsMatch
+    }
 
     private let intents = [
         ("open", "Открыт к общению"),
@@ -70,11 +105,52 @@ private struct AuthenticationView: View {
                         TextField("Handle", text: $handle)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .task(id: handle) {
+                                handleAvailability = nil
+                                handleCheckFailed = false
+                                checkingHandle = false
+                                let candidate = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard candidate.range(of: "^[A-Za-z0-9_.]{3,32}$",
+                                    options: .regularExpression) != nil else { return }
+                                checkingHandle = true
+                                do {
+                                    try await Task.sleep(for: .milliseconds(450))
+                                    try Task.checkCancellation()
+                                    let available = try await PubChatAPI().isHandleAvailable(candidate)
+                                    try Task.checkCancellation()
+                                    if handle == candidate {
+                                        handleAvailability = available
+                                        checkingHandle = false
+                                    }
+                                } catch is CancellationError {
+                                    // A newer input superseded this request.
+                                } catch {
+                                    if handle == candidate {
+                                        handleCheckFailed = true
+                                        checkingHandle = false
+                                    }
+                                }
+                            }
+                        if checkingHandle {
+                            Text("Проверяем username…").font(.caption).foregroundStyle(.secondary)
+                        } else if handleAvailability == false {
+                            Text("Этот username занят").font(.caption).foregroundStyle(.red)
+                        } else if handleAvailability == true {
+                            Text("✓ Username предварительно свободен").font(.caption).foregroundStyle(.green)
+                        } else if handleCheckFailed {
+                            Text("Не удалось проверить; окончательная проверка при регистрации")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         TextField("Отображаемое имя", text: $displayName)
                         TextField("Email (необязательно)", text: $email)
                             .textContentType(.emailAddress)
                             .keyboardType(.emailAddress)
                             .textInputAutocapitalization(.never)
+                        if !email.isEmpty {
+                            Text(emailValid ? "✓ Формат email корректен" : "Проверьте формат email")
+                                .font(.caption)
+                                .foregroundStyle(emailValid ? .green : .red)
+                        }
                         Picker("Цель общения", selection: $intent) {
                             ForEach(intents.indices, id: \.self) { index in
                                 Text(intents[index].1).tag(intents[index].0)
@@ -87,6 +163,24 @@ private struct AuthenticationView: View {
                     }
                     SecureField("Пароль", text: $password)
                         .textContentType(registering ? .newPassword : .password)
+                    if registering {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ProgressView(value: Double(passwordStrength), total: 4)
+                                .accessibilityLabel("Надёжность пароля")
+                            Text("Надёжность: " + ["Не задана", "Низкая", "Средняя", "Хорошая", "Высокая"][passwordStrength])
+                                .font(.caption).foregroundStyle(.secondary)
+                            if !password.isEmpty && password.count < 8 {
+                                Text("Минимум 8 символов").font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                        SecureField("Повтор пароля", text: $passwordConfirmation)
+                            .textContentType(.newPassword)
+                        if !passwordConfirmation.isEmpty {
+                            Text(passwordsMatch ? "✓ Пароли совпадают" : "Пароли не совпадают")
+                                .font(.caption)
+                                .foregroundStyle(passwordsMatch ? .green : .red)
+                        }
+                    }
                 }
 
                 if let error = session.errorMessage {
@@ -122,7 +216,7 @@ private struct AuthenticationView: View {
                     .disabled(
                         session.isBusy ||
                         password.isEmpty ||
-                        (registering ? handle.trimmingCharacters(in: .whitespaces).count < 3 : identifier.isEmpty)
+                        (registering ? !registrationReady : identifier.isEmpty)
                     )
                 }
             }
@@ -133,11 +227,12 @@ private struct AuthenticationView: View {
 
 private struct MainTabsView: View {
     @EnvironmentObject private var session: SessionViewModel
+    @State private var selectedTab = 0
     @State private var showCreateSpace = false
     @State private var editingSpace: Space?
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             NavigationStack {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
@@ -279,6 +374,7 @@ private struct MainTabsView: View {
                 }
             }
             .tabItem { Label("Пространства", systemImage: "square.grid.2x2.fill") }
+            .tag(0)
 
             NavigationStack {
                 SocialDiscoveryView()
@@ -293,14 +389,17 @@ private struct MainTabsView: View {
                     }
             }
             .tabItem { Label("Люди", systemImage: "person.2.fill") }
+            .tag(1)
 
             MessengerHubView()
                 .tabItem { Label("Чаты", systemImage: "bubble.left.and.bubble.right.fill") }
+                .tag(2)
 
             NavigationStack {
                 NotificationCenterView()
             }
             .tabItem { Label("Активность", systemImage: "bell.fill") }
+            .tag(3)
 
             NavigationStack {
                 Form {
@@ -338,6 +437,18 @@ private struct MainTabsView: View {
                 .navigationTitle("Профиль")
             }
             .tabItem { Label("Профиль", systemImage: "person.crop.circle.fill") }
+            .tag(4)
+        }
+        .onAppear {
+            if let type = PubChatAppDelegate.consumePushDestination() {
+                if type == "messenger" { selectedTab = 2 }
+                if type == "space_reply" { selectedTab = 0 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pubChatPushOpened)) { signal in
+            let type = signal.userInfo?["type"] as? String
+            if type == "messenger" { selectedTab = 2 }
+            if type == "space_reply" { selectedTab = 0 }
         }
         .task {
             await session.loadSpaceCategories()
