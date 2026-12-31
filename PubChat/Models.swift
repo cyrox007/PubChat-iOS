@@ -371,14 +371,85 @@ struct BirthdayNotificationPreferencePayload: Encodable {
     }
 }
 
+struct RegistrationPolicy: Decodable, Equatable {
+    let maxUtf8Bytes: Int?
+    init(maxUtf8Bytes: Int?) { self.maxUtf8Bytes = maxUtf8Bytes }
+    enum CodingKeys: String, CodingKey {
+        case maxCharacters = "max_characters"
+        case maxUtf8Bytes = "max_utf8_bytes"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard try c.decode(Int.self, forKey: .maxCharacters) == 128,
+              c.contains(.maxUtf8Bytes) else {
+            throw DecodingError.dataCorruptedError(forKey: .maxCharacters, in: c, debugDescription: "Unknown registration policy")
+        }
+        let bytes = try c.decodeIfPresent(Int.self, forKey: .maxUtf8Bytes)
+        guard bytes == nil || bytes == 72 else {
+            throw DecodingError.dataCorruptedError(forKey: .maxUtf8Bytes, in: c, debugDescription: "Unknown registration policy")
+        }
+        maxUtf8Bytes = bytes
+    }
+    func violates(_ password: String) -> Bool {
+        maxUtf8Bytes == 72 && (password.utf8.count > 72 || password.unicodeScalars.contains { $0.value == 0 })
+    }
+}
+
+/// Ephemeral authentication fields; never encoded or saved in UserDefaults/Keychain.
+struct AuthFormDraft {
+    var registering=false
+    var identifier=""
+    var handle=""
+    var displayName=""
+    var email=""
+    var password=""
+    var passwordConfirmation=""
+    var intent="open"
+
+    var passwordsMatch:Bool {
+        !passwordConfirmation.isEmpty && password.utf8.elementsEqual(passwordConfirmation.utf8)
+    }
+    var emailValid:Bool {
+        let candidate=email.trimmingCharacters(in:.whitespacesAndNewlines)
+        return candidate.isEmpty || (candidate.count<=254 &&
+            candidate.range(of:"^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$",options:.regularExpression) != nil)
+    }
+    func canSubmit(policy:RegistrationPolicy?,handleAvailable:Bool?,checkingHandle:Bool)->Bool {
+        if registering {
+            return handle.range(of:"^[A-Za-z0-9_.]{3,32}$",options:.regularExpression) != nil &&
+                handleAvailable != false && !checkingHandle && emailValid &&
+                (8...128).contains(password.unicodeScalars.count) && passwordsMatch &&
+                policy?.violates(password) != true
+        }
+        let trimmed=identifier.trimmingCharacters(in:.whitespacesAndNewlines)
+        return !trimmed.isEmpty && identifier.unicodeScalars.count<=255 &&
+            !password.isEmpty && password.unicodeScalars.count<=128
+    }
+    mutating func selectMode(_ registering:Bool) {
+        guard self.registering != registering else { return }
+        self.registering=registering
+        password=""
+        passwordConfirmation=""
+    }
+}
+
 struct APIProblem: Error, LocalizedError {
     let status: Int
     let reason: String
+    let retryAfter: TimeInterval?
+    init(status: Int, reason: String, retryAfter: TimeInterval? = nil) {
+        self.status = status
+        self.reason = reason
+        self.retryAfter = retryAfter
+    }
     var errorDescription: String? {
         switch status {
         case 401: return "Неверные учётные данные или истекла сессия."
         case 403: return "Доступ ограничен сервером: \(reason)"
         case 409: return "Конфликт данных: \(reason)"
+        case 422 where reason == "password_policy_temporarily_unavailable":
+            return "Во время обновления сервера: до 72 байт UTF-8 (кириллица и emoji занимают несколько байтов), без нулевого символа. Сократите пароль или обновите требования."
+        case 429, 503: return "Сервер временно занят. Повторите вручную после ожидания."
         case -1: return reason
         default: return "Ошибка сервера (\(status)): \(reason)"
         }
@@ -386,6 +457,24 @@ struct APIProblem: Error, LocalizedError {
 }
 
 enum APIErrorDecoder {
+    static func retryAfter(_ header: String?, now: Date = Date()) -> TimeInterval {
+        let raw=header?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+        let maxMillis:TimeInterval=2_147_483_647
+        if raw.range(of:"^[0-9]+$",options:.regularExpression) != nil {
+            guard let seconds=UInt64(raw), seconds<=2_147_483 else { return 2 }
+            return TimeInterval(seconds)
+        }
+        guard raw.range(of:"^[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$",options:.regularExpression) != nil else { return 2 }
+        let formatter=DateFormatter()
+        formatter.locale=Locale(identifier:"en_US_POSIX")
+        formatter.calendar=Calendar(identifier:.gregorian)
+        formatter.timeZone=TimeZone(secondsFromGMT:0)
+        formatter.dateFormat="EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        formatter.isLenient=false
+        guard let date=formatter.date(from:raw),formatter.string(from:date)==raw else { return 2 }
+        let remaining=max(0,date.timeIntervalSince(now))
+        return remaining.isFinite && remaining<=maxMillis/1000 ? remaining : 2
+    }
     static func reason(from data: Data) -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return "Повторите попытку позже."
